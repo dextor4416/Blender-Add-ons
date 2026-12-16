@@ -1317,6 +1317,22 @@ def draw_refine(layout, context):
         layout.operator("object.zenith_refine_track_restore", text="Restore Imported Track", icon='LOOP_BACK')
 
 
+def can_snap(obj):
+    """Meshes and Empties can be snapped, but not the tracking data: the reference objects and the tracking roots."""
+    if obj.type not in {'MESH', 'EMPTY'} or obj.name.startswith(REF_PREFIX):
+        return False
+    return not any(c.type == 'CAMERA' or c.name.startswith(REF_PREFIX) for c in obj.children)
+
+
+def snap_vertices(context, obj):
+    """World-space points that rest on the surface: the mesh, for an Empty the meshes under it, or else its origin."""
+    if obj.type == 'MESH':
+        return world_vertices(context, obj)
+    parts = [world_vertices(context, c) for c in obj.children_recursive if c.type == 'MESH']
+    parts = [p for p in parts if p is not None]
+    return np.vstack(parts) if parts else np.array([obj.matrix_world.translation])
+
+
 class OBJECT_OT_zenith_snap_to_surface(bpy.types.Operator):
     """Rest the selected objects on the real surface under them, measured by the recording's AR point cloud.
     An object only stays locked to the plate if it sits at the real surface's depth"""
@@ -1338,27 +1354,35 @@ class OBJECT_OT_zenith_snap_to_surface(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.selected_objects
+        if not any(can_snap(obj) for obj in context.selected_objects):
+            cls.poll_message_set("Select a mesh or an Empty (not the camera or the tracking data)")
+            return False
+        return True
 
     def execute(self, context):
-        import numpy as np
         pts = reference_cloud_points(context.scene)
         if pts is None:
             self.report({'ERROR'}, "No Zenith point cloud in the scene: import a recording made with the updated app")
             return {'CANCELLED'}
         moved, skipped = 0, []
-        for obj in context.selected_objects:
-            if obj.name.startswith(REF_PREFIX) or obj.type == 'CAMERA' or (obj.type == 'EMPTY' and obj.children):
-                continue   # reference data, cameras and tracking roots are never moved
+        chosen = [obj for obj in context.selected_objects if can_snap(obj)]
+        for obj in chosen:
+            parent = obj.parent
+            while parent is not None and parent not in chosen:
+                parent = parent.parent
+            if parent is not None:
+                continue   # it moves along with its selected parent
             # Use the real (evaluated) vertices: the corners of a rotated object's bounding box hang below the
             # mesh, which would leave a tilted object floating above the surface after snapping.
-            world = world_vertices(context, obj)
+            world = snap_vertices(context, obj)
             if world is None:
                 skipped.append(obj.name)
                 continue
             xs, ys = world[:, 0], world[:, 1]
             lowest = float(world[:, 2].min())
             highest = float(world[:, 2].max())
+            if len(world) == 1:
+                highest += self.search_below      # an Empty has no height: look the same distance above it
             in_band = (pts[:, 2] >= lowest - self.search_below) & (pts[:, 2] <= highest)
             sel = np.zeros(0)
             for grow in (1.0, 2.0, 4.0):
